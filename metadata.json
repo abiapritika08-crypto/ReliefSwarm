@@ -1,0 +1,6 @@
+{
+  "name": "ReliefSwarm",
+  "description": "AI-powered disaster response and supply chain command platform for Hyderabad, coordinating specialized agents and relief deliveries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
