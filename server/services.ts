@@ -42,8 +42,9 @@ export async function fetchOpenMeteoWeather(): Promise<WeatherState> {
 
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) {
-      throw new Error(`Open-Meteo HTTP ${res.status}`);
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      throw new Error(`Open-Meteo HTTP ${res.status} (${contentType || 'unknown'})`);
     }
     const data = (await res.json()) as {
       current?: {
@@ -403,8 +404,9 @@ export async function computeSafeRoute(
         },
       );
 
-      if (!res.ok) {
-        throw new Error(`OpenRouteService HTTP ${res.status}`);
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || (!contentType.includes('json') && !contentType.includes('geo+json'))) {
+        throw new Error(`OpenRouteService HTTP ${res.status} (${contentType || 'unknown'})`);
       }
 
       const geojson = (await res.json()) as {

@@ -34,66 +34,133 @@ async function startServer(): Promise<void> {
     socket.send(JSON.stringify(engine.getState()));
   });
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get('/api/state', (_req, res) => {
     res.json(engine.getState());
   });
 
-  app.post('/api/weather/refresh', async (_req, res) => {
-    const state = await engine.initializeWeather();
-    res.json({ ok: true, state });
+  app.post('/api/weather/refresh', async (_req, res, next) => {
+    try {
+      const state = await engine.initializeWeather();
+      res.json({ ok: true, state });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/simulate/flood', async (_req, res) => {
-    const result = await engine.simulateFlood();
-    res.json({ ok: true, message: result.message, state: result.state });
+  app.post('/api/simulate/flood', async (_req, res, next) => {
+    try {
+      const result = await engine.simulateFlood();
+      res.json({ ok: true, message: result.message, state: result.state });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/simulate/reset', async (_req, res) => {
-    const state = await engine.reset();
-    res.json({ ok: true, state });
+  app.post('/api/simulate/reset', async (_req, res, next) => {
+    try {
+      const state = await engine.reset();
+      res.json({ ok: true, state });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/orders/:id/approve', async (req, res) => {
-    const orderId = String(req.params.id ?? '').trim();
-    if (!ORDER_ID_RE.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
-      return;
+  app.post('/api/orders/:id/approve', async (req, res, next) => {
+    try {
+      const orderId = String(req.params.id ?? '').trim();
+      if (!ORDER_ID_RE.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
+        return;
+      }
+      const result = await engine.approveOrder(orderId);
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      next(err);
     }
-    const result = await engine.approveOrder(orderId);
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.json(result);
   });
 
-  app.post('/api/orders/:id/reject', async (req, res) => {
-    const orderId = String(req.params.id ?? '').trim();
-    if (!ORDER_ID_RE.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
-      return;
+  app.post('/api/orders/:id/reject', async (req, res, next) => {
+    try {
+      const orderId = String(req.params.id ?? '').trim();
+      if (!ORDER_ID_RE.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
+        return;
+      }
+      const result = await engine.rejectOrder(orderId);
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      next(err);
     }
-    const result = await engine.rejectOrder(orderId);
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.json(result);
   });
 
-  app.post('/api/orders/:id/explain', async (req, res) => {
-    const orderId = String(req.params.id ?? '').trim();
-    if (!ORDER_ID_RE.test(orderId)) {
-      res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
-      return;
+  app.post('/api/orders/:id/explain', async (req, res, next) => {
+    try {
+      const orderId = String(req.params.id ?? '').trim();
+      if (!ORDER_ID_RE.test(orderId)) {
+        res.status(400).json({ ok: false, error: 'Invalid order ID format.' });
+        return;
+      }
+      const result = await engine.explainOrder(orderId);
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      next(err);
     }
-    const result = await engine.explainOrder(orderId);
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.json(result);
   });
+
+  // Never let unmatched /api/* requests fall through to SPA index.html
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      ok: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  // Return JSON errors for /api/* instead of Express default HTML error pages
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (req.path.startsWith('/api')) {
+        const status =
+          typeof (err as { status?: number })?.status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+        const message =
+          err instanceof Error ? err.message : 'Internal server error.';
+        res.status(status).json({ ok: false, error: message });
+        return;
+      }
+      next(err);
+    },
+  );
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');

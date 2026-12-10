@@ -97,6 +97,56 @@ const NAV_VIEWS: NavViewItem[] = [
   },
 ];
 
+async function fetchApiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Accept: 'application/json',
+      ...init?.headers,
+    },
+  });
+  const contentType = res.headers.get('content-type') ?? '';
+  const rawText = await res.text();
+  const trimmed = rawText.trimStart();
+  const looksLikeJson =
+    contentType.includes('application/json') ||
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[');
+
+  if (!looksLikeJson) {
+    if (!res.ok) {
+      throw new Error(
+        `Request to ${url} failed with HTTP ${res.status} (non-JSON response).`,
+      );
+    }
+    throw new Error(
+      `API endpoint ${url} returned HTML instead of JSON. Please verify the ReliefSwarm backend server is running.`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(
+      `Invalid JSON received from ${url} (HTTP ${res.status}).`,
+    );
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error
+        : `HTTP ${res.status}`;
+    throw new Error(errMsg);
+  }
+
+  return parsed as T;
+}
+
 function resolveAlertLocation(
   alert: AlertItem,
   state: SwarmState,
@@ -181,9 +231,7 @@ export default function App() {
 
   const fetchInitialState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as SwarmState;
+      const data = await fetchApiJson<SwarmState>('/api/state');
       setState(data);
       setBannerError(null);
     } catch (err) {
@@ -219,6 +267,7 @@ export default function App() {
         try {
           const nextState = JSON.parse(String(event.data)) as SwarmState;
           setState(nextState);
+          setBannerError(null);
           setLoading(false);
         } catch {
           // Ignore malformed frame
@@ -335,15 +384,11 @@ export default function App() {
     setActionBusy(true);
     setBannerError(null);
     try {
-      const res = await fetch('/api/simulate/flood', { method: 'POST' });
-      const data = (await res.json()) as {
+      const data = await fetchApiJson<{
         ok?: boolean;
         state?: SwarmState;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      }>('/api/simulate/flood', { method: 'POST' });
       if (data.state) setState(data.state);
     } catch (err) {
       setBannerError(
@@ -358,15 +403,11 @@ export default function App() {
     setActionBusy(true);
     setBannerError(null);
     try {
-      const res = await fetch('/api/simulate/reset', { method: 'POST' });
-      const data = (await res.json()) as {
+      const data = await fetchApiJson<{
         ok?: boolean;
         state?: SwarmState;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      }>('/api/simulate/reset', { method: 'POST' });
       if (data.state) {
         setState(data.state);
         setToasts([]);
@@ -383,18 +424,13 @@ export default function App() {
     setBusyOrderId(orderId);
     setBannerError(null);
     try {
-      const res = await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/approve`,
-        { method: 'POST' },
-      );
-      const data = (await res.json()) as {
+      const data = await fetchApiJson<{
         ok?: boolean;
         state?: SwarmState;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      }>(`/api/orders/${encodeURIComponent(orderId)}/approve`, {
+        method: 'POST',
+      });
       if (data.state) setState(data.state);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Approval failed');
@@ -407,18 +443,13 @@ export default function App() {
     setBusyOrderId(orderId);
     setBannerError(null);
     try {
-      const res = await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/reject`,
-        { method: 'POST' },
-      );
-      const data = (await res.json()) as {
+      const data = await fetchApiJson<{
         ok?: boolean;
         state?: SwarmState;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      }>(`/api/orders/${encodeURIComponent(orderId)}/reject`, {
+        method: 'POST',
+      });
       if (data.state) setState(data.state);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Rejection failed');
@@ -431,18 +462,13 @@ export default function App() {
     setBusyOrderId(orderId);
     setBannerError(null);
     try {
-      const res = await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}/explain`,
-        { method: 'POST' },
-      );
-      const data = (await res.json()) as {
+      const data = await fetchApiJson<{
         ok?: boolean;
         state?: SwarmState;
         error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      }>(`/api/orders/${encodeURIComponent(orderId)}/explain`, {
+        method: 'POST',
+      });
       if (data.state) setState(data.state);
     } catch (err) {
       setBannerError(
@@ -455,10 +481,17 @@ export default function App() {
 
   const handleRefreshWeather = async () => {
     setWeatherRefreshing(true);
+    setBannerError(null);
     try {
-      const res = await fetch('/api/weather/refresh', { method: 'POST' });
-      const data = (await res.json()) as { state?: SwarmState };
+      const data = await fetchApiJson<{ state?: SwarmState }>(
+        '/api/weather/refresh',
+        { method: 'POST' },
+      );
       if (data.state) setState(data.state);
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Weather refresh failed',
+      );
     } finally {
       setWeatherRefreshing(false);
     }
