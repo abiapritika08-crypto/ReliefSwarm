@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -14,6 +15,12 @@ const ORDER_ID_RE = /^ORD-\d{1,6}$/;
 
 async function startServer(): Promise<void> {
   const app = express();
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   app.use(express.json({ limit: '64kb' }));
 
   const server = http.createServer(app);
@@ -32,11 +39,6 @@ async function startServer(): Promise<void> {
 
   wss.on('connection', (socket) => {
     socket.send(JSON.stringify(engine.getState()));
-  });
-
-  app.use('/api', (_req, res, next) => {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
   });
 
   app.get('/api/health', (_req, res) => {
@@ -119,7 +121,7 @@ async function startServer(): Promise<void> {
       }
       const result = await engine.explainOrder(orderId);
       if (!result.ok) {
-        res.status(400).json(result);
+        res.status(result.status ?? 400).json(result);
         return;
       }
       res.json(result);
@@ -148,7 +150,7 @@ async function startServer(): Promise<void> {
         next(err);
         return;
       }
-      if (req.path.startsWith('/api')) {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
         const status =
           typeof (err as { status?: number })?.status === 'number'
             ? (err as { status: number }).status
@@ -162,8 +164,13 @@ async function startServer(): Promise<void> {
     },
   );
 
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
+  const distDir = path.resolve(__dirname, 'dist');
+  const useBuiltDist =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.NODE_ENV !== 'development' &&
+      fs.existsSync(path.join(distDir, 'index.html')));
+
+  if (useBuiltDist) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

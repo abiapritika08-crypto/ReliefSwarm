@@ -500,8 +500,10 @@ export class ReliefSwarmEngine {
       this.state.serviceModes.ai = briefing.source;
       this.pushLog(
         'coordinator',
-        'Decision briefing ready',
-        briefing.explanation,
+        briefing.error ? 'Decision briefing fallback' : 'Decision briefing ready',
+        briefing.error
+          ? `${briefing.error} Showing operational summary.`
+          : briefing.explanation,
         briefing.source,
       );
       this.emit();
@@ -749,10 +751,15 @@ export class ReliefSwarmEngine {
 
   public async explainOrder(
     orderId: string,
-  ): Promise<{ ok: boolean; error?: string; state: SwarmState }> {
+  ): Promise<{ ok: boolean; error?: string; status?: number; state: SwarmState }> {
     const order = this.state.orders.find((o) => o.id === orderId);
     if (!order) {
-      return { ok: false, error: `Order ${orderId} not found.`, state: this.getState() };
+      return {
+        ok: false,
+        error: `Order ${orderId} not found.`,
+        status: 404,
+        state: this.getState(),
+      };
     }
 
     const stage =
@@ -780,11 +787,22 @@ export class ReliefSwarmEngine {
     this.state.serviceModes.ai = briefing.source;
     this.pushLog(
       'coordinator',
-      'Refreshed decision briefing',
-      `${order.id} explanation updated (${briefing.source}).`,
+      briefing.error ? 'Gemini briefing API error' : 'Refreshed decision briefing',
+      briefing.error
+        ? `${order.id}: ${briefing.error}`
+        : `${order.id} explanation updated (${briefing.source}).`,
       briefing.source,
     );
     this.emit();
+
+    if (briefing.error) {
+      return {
+        ok: false,
+        error: briefing.error,
+        status: briefing.errorStatus ?? 502,
+        state: this.getState(),
+      };
+    }
     return { ok: true, state: this.getState() };
   }
 

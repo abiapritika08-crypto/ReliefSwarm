@@ -220,6 +220,7 @@ export default function App() {
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const alertsInitializedRef = useRef(false);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasLoadedRef = useRef(false);
 
   // Live ticking clock in status ribbon
   useEffect(() => {
@@ -232,6 +233,7 @@ export default function App() {
   const fetchInitialState = useCallback(async () => {
     try {
       const data = await fetchApiJson<SwarmState>('/api/state');
+      hasLoadedRef.current = true;
       setState(data);
       setBannerError(null);
     } catch (err) {
@@ -267,7 +269,10 @@ export default function App() {
         try {
           const nextState = JSON.parse(String(event.data)) as SwarmState;
           setState(nextState);
-          setBannerError(null);
+          if (!hasLoadedRef.current) {
+            hasLoadedRef.current = true;
+            setBannerError(null);
+          }
           setLoading(false);
         } catch {
           // Ignore malformed frame
@@ -293,7 +298,11 @@ export default function App() {
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
       }
-      if (socket && socket.readyState === WebSocket.OPEN) {
+      if (
+        socket &&
+        (socket.readyState === WebSocket.OPEN ||
+          socket.readyState === WebSocket.CONNECTING)
+      ) {
         socket.close();
       }
     };

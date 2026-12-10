@@ -41,7 +41,31 @@ export async function fetchOpenMeteoWeather(): Promise<WeatherState> {
     'https://api.open-meteo.com/v1/forecast?latitude=17.3850&longitude=78.4867&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_speed_10m&hourly=precipitation_probability&forecast_days=1&timezone=Asia%2FKolkata';
 
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    let res: Response | null = null;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const candidate = await fetch(url, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (candidate.status >= 500 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        res = candidate;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+      }
+    }
+    if (!res) {
+      throw lastErr instanceof Error ? lastErr : new Error('Open-Meteo request failed');
+    }
     const contentType = res.headers.get('content-type') ?? '';
     if (!res.ok || !contentType.includes('application/json')) {
       throw new Error(`Open-Meteo HTTP ${res.status} (${contentType || 'unknown'})`);
@@ -376,37 +400,73 @@ export async function computeSafeRoute(
         ],
       };
 
-      if (activeFloods.length > 0) {
+      const validPolygons = activeFloods
+        .map((fz) => {
+          const ring = fz.coordinates.map(([lat, lng]) => [lng, lat]);
+          if (ring.length < 3) return null;
+          const first = ring[0];
+          const last = ring[ring.length - 1];
+          if (first[0] !== last[0] || first[1] !== last[1]) {
+            ring.push([first[0], first[1]]);
+          }
+          return [ring];
+        })
+        .filter((poly): poly is number[][][] => poly !== null);
+
+      if (validPolygons.length > 0) {
         body.options = {
           avoid_polygons: {
             type: 'MultiPolygon',
-            coordinates: activeFloods.map((fz) => {
-              const ring = fz.coordinates.map(([lat, lng]) => [lng, lat]);
-              if (ring.length > 0) {
-                ring.push([...ring[0]]);
-              }
-              return [ring];
-            }),
+            coordinates: validPolygons,
           },
         };
       }
 
-      const res = await fetch(
-        'https://api.openrouteservice.org/v2/directions/driving-car/geojson',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: orsKey,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(7000),
-        },
-      );
+      let res: Response | null = null;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const candidate = await fetch(
+            'https://api.openrouteservice.org/v2/directions/driving-car/geojson',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: orsKey,
+                'Content-Type': 'application/json',
+                Accept: 'application/json, application/geo+json',
+              },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(7000),
+            },
+          );
+          if ((candidate.status === 429 || candidate.status >= 500) && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          res = candidate;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+        }
+      }
+
+      if (!res) {
+        throw lastErr instanceof Error ? lastErr : new Error('OpenRouteService request failed');
+      }
 
       const contentType = res.headers.get('content-type') ?? '';
-      if (!res.ok || (!contentType.includes('json') && !contentType.includes('geo+json'))) {
-        throw new Error(`OpenRouteService HTTP ${res.status} (${contentType || 'unknown'})`);
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(
+          `OpenRouteService HTTP ${res.status}: ${errBody.slice(0, 200) || contentType || 'error'}`,
+        );
+      }
+      if (!contentType.includes('json') && !contentType.includes('geo+json')) {
+        throw new Error(`OpenRouteService returned non-JSON (${contentType || 'unknown'})`);
       }
 
       const geojson = (await res.json()) as {
@@ -465,9 +525,77 @@ export interface DecisionBriefingInput {
   activeBlockedRoads: BlockedRoad[];
 }
 
+function formatGeminiError(err: unknown): {
+  message: string;
+  status: number;
+  retryable: boolean;
+} {
+  const errObj = err as { status?: number; message?: string } | null;
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(err);
+  const status =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')
+        ? 429
+        : rawMessage.includes('403') || rawMessage.includes('PERMISSION_DENIED')
+          ? 403
+          : rawMessage.includes('400') || rawMessage.includes('API_KEY_INVALID')
+            ? 400
+            : rawMessage.includes('404') || rawMessage.includes('NOT_FOUND')
+              ? 404
+              : 502;
+
+  if (status === 400 || status === 403 || rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
+    return {
+      message:
+        'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      status,
+      retryable: false,
+    };
+  }
+
+  if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+    const isDailyQuota =
+      rawMessage.includes('PerDay') ||
+      rawMessage.includes('per day') ||
+      rawMessage.includes('FreeTier');
+    return {
+      message: isDailyQuota
+        ? 'Gemini API daily free-tier quota exceeded (429). Attach a billing-enabled key in Settings > Secrets to restore live AI briefings.'
+        : 'Gemini API rate limit exceeded (429). Please retry shortly.',
+      status: 429,
+      retryable: !isDailyQuota,
+    };
+  }
+
+  if (status === 404 || rawMessage.includes('NOT_FOUND')) {
+    return {
+      message: 'Gemini model gemini-4-hydrogen was not found (404).',
+      status: 404,
+      retryable: false,
+    };
+  }
+
+  return {
+    message: `Gemini API request failed (${status}): ${rawMessage.slice(0, 140)}`,
+    status,
+    retryable: status >= 500 || status === 502,
+  };
+}
+
 export async function explainAgentDecision(
   input: DecisionBriefingInput,
-): Promise<{ explanation: string; source: DataSource }> {
+): Promise<{
+  explanation: string;
+  source: DataSource;
+  error?: string;
+  errorStatus?: number;
+}> {
   const { stage, order, weather, activeFloods, activeBlockedRoads } = input;
   const itemsText = Object.entries(order.items)
     .filter(([, qty]) => (qty ?? 0) > 0)
@@ -489,49 +617,70 @@ export async function explainAgentDecision(
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return { explanation: fallbackText, source: 'mock' };
+    return {
+      explanation: fallbackText,
+      source: 'mock',
+      error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      errorStatus: 400,
+    };
   }
 
-  try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
       },
-    });
+    },
+  });
 
-    const prompt = [
-      `Stage: ${stage}`,
-      `Order: ${order.id} (${itemsText}) from ${order.warehouseName} to ${order.shelterName}`,
-      `Weather: ${weather.conditionLabel}, ${weather.rainMm} mm/h rain, hazard=${weather.hazardLevel}`,
-      `Active flood zones: ${activeFloods.map((f) => f.name).join('; ') || 'None'}`,
-      `Blocked roads: ${activeBlockedRoads.map((r) => r.name).join('; ') || 'None'}`,
-      `Assigned truck: ${order.assignedTruckName ?? 'None yet'}`,
-      `Route: ${order.distanceKm} km, ETA ${order.etaMinutes} min, routing=${order.routeSource}`,
-      `Explain in 2 crisp, factual sentences why the agent swarm reached this decision for the Hyderabad emergency operator. Do not mention API keys, JSON, or internal code.`,
-    ].join('\n');
+  const prompt = [
+    `Stage: ${stage}`,
+    `Order: ${order.id} (${itemsText}) from ${order.warehouseName} to ${order.shelterName}`,
+    `Weather: ${weather.conditionLabel}, ${weather.rainMm} mm/h rain, hazard=${weather.hazardLevel}`,
+    `Active flood zones: ${activeFloods.map((f) => f.name).join('; ') || 'None'}`,
+    `Blocked roads: ${activeBlockedRoads.map((r) => r.name).join('; ') || 'None'}`,
+    `Assigned truck: ${order.assignedTruckName ?? 'None yet'}`,
+    `Route: ${order.distanceKm} km, ETA ${order.etaMinutes} min, routing=${order.routeSource}`,
+    `Explain in 2 crisp, factual sentences why the agent swarm reached this decision for the Hyderabad emergency operator. Do not mention API keys, JSON, or internal code.`,
+  ].join('\n');
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are the briefing narrator for ReliefSwarm Hyderabad Emergency Operations. Summarize multi-agent logistics decisions in exactly 2 concise, plain-English operational sentences.',
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+  let lastClassified: ReturnType<typeof formatGeminiError> | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are the briefing narrator for ReliefSwarm Hyderabad Emergency Operations. Summarize multi-agent logistics decisions in exactly 2 concise, plain-English operational sentences.',
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
         },
-      },
-    });
+      });
 
-    const text = response.text?.trim();
-    if (!text) {
-      throw new Error('Empty Gemini response');
+      const text = response.text?.trim();
+      if (!text) {
+        throw new Error('Empty Gemini response');
+      }
+      return { explanation: text, source: 'live' };
+    } catch (err) {
+      const classified = formatGeminiError(err);
+      lastClassified = classified;
+      if (classified.retryable && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      console.warn('Gemini briefing failed, falling back to operational summary:', classified.message);
+      break;
     }
-    return { explanation: text, source: 'live' };
-  } catch (err) {
-    console.warn('Gemini briefing failed, falling back to mock explanation:', err);
-    return { explanation: fallbackText, source: 'mock' };
   }
+
+  return {
+    explanation: fallbackText,
+    source: 'mock',
+    error: lastClassified?.message ?? 'Gemini API request failed.',
+    errorStatus: lastClassified?.status ?? 502,
+  };
 }
